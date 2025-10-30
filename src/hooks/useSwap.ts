@@ -7,6 +7,7 @@ import { SwapService } from '../services/swapService';
 import { WalletService } from '../services/walletService';
 import { useConfig } from '../contexts/ConfigContext';
 import { usePool } from '../contexts/PoolContext';
+import { useTransactions } from '../contexts/TransactionContext';
 import { parseTokenAmount } from '../utils/formatting';
 import { FEES } from '../utils/constants';
 
@@ -30,6 +31,7 @@ export function useSwap() {
   const wallet = useWallet();
   const config = useConfig();
   const { getOptimalPool, refreshPools } = usePool();
+  const { addTransaction } = useTransactions();
 
   const [state, setState] = useState<SwapState>({
     tokenIn: null,
@@ -251,6 +253,18 @@ export function useSwap() {
         state.slippage
       );
 
+      // Save transaction to history
+      addTransaction({
+        signature,
+        type: 'swap',
+        tokenIn: state.tokenIn.mint,
+        tokenOut: state.tokenOut.mint,
+        amountIn: amountInSmallest,
+        amountOut: amountOutSmallest,
+        timestamp: Date.now(),
+        status: 'pending',
+      });
+
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -269,7 +283,7 @@ export function useSwap() {
         error: error instanceof Error ? error.message : 'Swap failed',
       }));
     }
-  }, [wallet, state, swapService, refreshPools]);
+  }, [wallet, state, swapService, refreshPools, addTransaction]);
 
   // Clear error
   const clearError = useCallback(() => {

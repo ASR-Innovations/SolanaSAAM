@@ -7,6 +7,7 @@ import { LiquidityService, type LiquidityPosition } from '../services/liquidityS
 import { WalletService } from '../services/walletService';
 import { useConfig } from '../contexts/ConfigContext';
 import { usePool } from '../contexts/PoolContext';
+import { useTransactions } from '../contexts/TransactionContext';
 import { parseTokenAmount } from '../utils/formatting';
 
 type LiquidityMode = 'add' | 'remove';
@@ -36,6 +37,7 @@ export function useLiquidity() {
   const wallet = useWallet();
   const config = useConfig();
   const { pools, refreshPools } = usePool();
+  const { addTransaction } = useTransactions();
 
   const [state, setState] = useState<LiquidityState>({
     mode: 'add',
@@ -157,7 +159,7 @@ export function useLiquidity() {
           const amountASmallest = parseTokenAmount(state.amountA, state.tokenA!.decimals);
           const isTokenA = state.selectedPool!.tokenA === state.tokenA!.mint;
 
-          const { amountA, amountB, lpTokens } = liquidityService.calculateLiquidityAmounts(
+          const { amountB, lpTokens } = liquidityService.calculateLiquidityAmounts(
             state.selectedPool!,
             amountASmallest,
             isTokenA,
@@ -185,7 +187,7 @@ export function useLiquidity() {
           const amountBSmallest = parseTokenAmount(state.amountB, state.tokenB!.decimals);
           const isTokenA = state.selectedPool!.tokenB === state.tokenA!.mint;
 
-          const { amountA, amountB, lpTokens } = liquidityService.calculateLiquidityAmounts(
+          const { amountA, lpTokens } = liquidityService.calculateLiquidityAmounts(
             state.selectedPool!,
             amountBSmallest,
             !isTokenA,
@@ -404,6 +406,19 @@ export function useLiquidity() {
         poolAmountB
       );
 
+      // Save transaction to history
+      addTransaction({
+        signature,
+        type: 'add_liquidity',
+        tokenA: state.tokenA.mint,
+        tokenB: state.tokenB.mint,
+        amountA: amountASmallest,
+        amountB: amountBSmallest,
+        lpTokens: parseTokenAmount(state.expectedLpTokens, 9),
+        timestamp: Date.now(),
+        status: 'pending',
+      });
+
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -423,7 +438,7 @@ export function useLiquidity() {
         error: error instanceof Error ? error.message : 'Add liquidity failed',
       }));
     }
-  }, [wallet, state, liquidityService, refreshPools]);
+  }, [wallet, state, liquidityService, refreshPools, addTransaction]);
 
   // Execute remove liquidity
   const executeRemoveLiquidity = useCallback(async () => {
@@ -458,6 +473,19 @@ export function useLiquidity() {
         lpTokenAmountSmallest
       );
 
+      // Save transaction to history
+      addTransaction({
+        signature,
+        type: 'remove_liquidity',
+        tokenA: state.tokenA!.mint,
+        tokenB: state.tokenB!.mint,
+        amountA: parseTokenAmount(state.expectedTokenA, state.tokenA!.decimals),
+        amountB: parseTokenAmount(state.expectedTokenB, state.tokenB!.decimals),
+        lpTokens: lpTokenAmountSmallest,
+        timestamp: Date.now(),
+        status: 'pending',
+      });
+
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -477,7 +505,7 @@ export function useLiquidity() {
         error: error instanceof Error ? error.message : 'Remove liquidity failed',
       }));
     }
-  }, [wallet, state, liquidityService, refreshPools]);
+  }, [wallet, state, liquidityService, refreshPools, addTransaction]);
 
   // Clear error
   const clearError = useCallback(() => {
