@@ -1,73 +1,115 @@
-# React + TypeScript + Vite
+# DEX Helper Scripts
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Utility scripts for managing test tokens and checking balances on Solana Devnet.
 
-Currently, two official plugins are available:
+## Prerequisites
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+- Node.js installed
+- Solana CLI wallet configured (`~/.config/solana/id.json`)
+- SOL in your wallet for transaction fees
 
-## React Compiler
+## Scripts
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### 1. Check Balance
 
-## Expanding the ESLint configuration
+Check the actual on-chain token balances for any wallet:
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+node scripts/check-balance.js <WALLET_ADDRESS>
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+**Example:**
+```bash
+node scripts/check-balance.js HzkaW8LY5uDaDpSvEscSEcrTnngSgwAvsQZzVzCk6TvX
 ```
+
+**Output:**
+- SOL balance
+- Token balances for USDC, SOL, USDT, ETH
+- Associated Token Account (ATA) addresses
+- Status of each token account
+
+### 2. Mint Test Tokens
+
+Mint test tokens to any wallet address:
+
+```bash
+node scripts/mint-test-tokens.js <WALLET_ADDRESS> <AMOUNT>
+```
+
+**Example:**
+```bash
+node scripts/mint-test-tokens.js HzkaW8LY5uDaDpSvEscSEcrTnngSgwAvsQZzVzCk6TvX 10000
+```
+
+This will mint:
+- 10,000 USDC
+- 10,000 SOL (wrapped)
+- 10,000 USDT  
+- 10,000 ETH (wrapped)
+
+**Requirements:**
+- Your Solana CLI wallet must have mint authority for the tokens
+- You need at least 0.5 SOL for transaction fees
+
+## Common Issues
+
+### "Error loading payer wallet"
+
+You need to create a Solana CLI wallet:
+
+```bash
+solana-keygen new
+```
+
+### "Insufficient SOL for transaction fees"
+
+Get SOL from the devnet faucet:
+
+```bash
+solana airdrop 2
+```
+
+Or visit: https://faucet.solana.com/
+
+### "Account does not exist"
+
+The mint script will automatically create the token account.
+
+## Token Mints (Devnet)
+
+- **USDC**: `BJYyjsX1xPbjL661mozEnU2vPf5gznbZAdGRXQh9Gufa`
+- **SOL**: `7YGTPNq1Xw1AWt4BfDqd82DAvmyNLEC1RdHzJX9PDB5r`
+- **USDT**: `F7CVt32PGjVCJo7N4PS4qUzXVMBQBj3iV4qCVFdHgseu`
+- **ETH**: `7K7yLbVHtvcP6zUk6KCCyedDLFuLdNu1eawvsL13LPd`
+
+## Workflow
+
+1. **Check your balance:**
+   ```bash
+   node scripts/check-balance.js YOUR_WALLET
+   ```
+
+2. **Get SOL if needed:**
+   ```bash
+   solana airdrop 2
+   ```
+
+3. **Mint test tokens:**
+   ```bash
+   node scripts/mint-test-tokens.js YOUR_WALLET 10000
+   ```
+
+4. **Verify balance:**
+   ```bash
+   node scripts/check-balance.js YOUR_WALLET
+   ```
+
+5. **Use the DEX UI to swap!**
+
+## Notes
+
+- These scripts work on **Solana Devnet** only
+- Tokens are for testing purposes
+- Transactions are confirmed before returning
+- Each mint operation includes a 1-second delay to avoid rate limiting

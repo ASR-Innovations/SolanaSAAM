@@ -1,2 +1,3 @@
-export { WalletButton } from './WalletButton';
-export { WalletBalance } from './WalletBalance';
+export { SolanaWalletConnector } from './SolanaWalletConnector';
+export { WalletConnectButton } from './WalletConnectButton';
+export {};

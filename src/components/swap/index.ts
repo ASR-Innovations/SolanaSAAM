@@ -1,3 +1,3 @@
-export { TokenInput } from './TokenInput';
+export { SolanaSwapInterface } from './SolanaSwapInterface';
+export { SwapConfirmationModal } from './SwapConfirmationModal';
 export { SwapSettings } from './SwapSettings';
-export { SwapInterface } from './SwapInterface';

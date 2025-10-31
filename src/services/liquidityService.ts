@@ -1,373 +1,518 @@
-import { Connection, PublicKey, Transaction, TransactionInstruction } from '@solana/web3.js';
-import { getAccount, getAssociatedTokenAddress } from '@solana/spl-token';
-import type { WalletContextState } from '@solana/wallet-adapter-react';
-import BigNumber from 'bignumber.js';
-import type { Pool } from '../types/pool';
+import { Connection, PublicKey, Transaction } from '@solana/web3.js';
+import { WalletContextState } from '@solana/wallet-adapter-react';
+import { Pool, TransactionStatus } from '@/types';
+import { getAssociatedTokenAddress, TOKEN_PROGRAM_ID } from '@solana/spl-token';
+import { calculateLiquidityTokens } from '@/utils/calculations';
 import {
-  calculateLiquidityAmounts,
-  calculateRemoveLiquidityAmounts,
-} from '../utils/calculations';
-import { ERROR_MESSAGES } from '../utils/constants';
+  createAddLiquidityInstruction,
+  createRemoveLiquidityInstruction,
+} from '@/lib/solana/poolInstructions';
+import { findOrCreateATA } from '@/lib/swapInstructions';
+import dexConfig from '@/config/dex-config.json';
 
-export interface LiquidityPosition {
-  pool: Pool;
-  lpTokenBalance: string;
-  sharePercent: number;
-  tokenAAmount: string;
-  tokenBAmount: string;
+export interface LiquidityExecutionResult {
+  signature: string;
+  status: TransactionStatus;
+  error?: string;
 }
 
-/**
- * Service for managing liquidity operations
- */
+export interface AddLiquidityParams {
+  pool: Pool;
+  amountA: bigint;
+  amountB: bigint;
+  minLpTokens?: bigint; // Minimum LP tokens to receive (slippage protection)
+}
+
+export interface RemoveLiquidityParams {
+  pool: Pool;
+  lpTokenAmount: bigint;
+  minTokenA?: bigint; // Minimum token A to receive
+  minTokenB?: bigint; // Minimum token B to receive
+}
+
 export class LiquidityService {
   private connection: Connection;
-  private programId: PublicKey;
+  private programId?: PublicKey; // AMM Program ID - to be configured
 
-  constructor(connection: Connection, programId: string) {
+  constructor(connection: Connection, programId?: string) {
     this.connection = connection;
-    this.programId = new PublicKey(programId);
+    if (programId) {
+      try {
+        this.programId = new PublicKey(programId);
+      } catch (error) {
+        console.warn('Invalid program ID:', error);
+      }
+    }
   }
 
   /**
-   * Calculate required token amounts for adding liquidity proportionally
-   * @param pool - Pool to add liquidity to
-   * @param tokenAmount - Amount of one token being added
-   * @param isTokenA - Whether the amount is for token A (true) or token B (false)
-   * @param totalLpSupply - Total supply of LP tokens
-   * @returns Object containing amounts for both tokens and LP tokens to receive
+   * Calculate expected LP tokens for adding liquidity
    */
-  calculateLiquidityAmounts(
+  calculateExpectedLpTokens(
     pool: Pool,
-    tokenAmount: string,
-    isTokenA: boolean,
-    totalLpSupply: string
-  ): { amountA: string; amountB: string; lpTokens: string } {
-    return calculateLiquidityAmounts(
-      tokenAmount,
-      isTokenA,
-      pool.liquidityA,
-      pool.liquidityB,
-      totalLpSupply
+    amountA: bigint,
+    amountB: bigint
+  ): bigint {
+    return calculateLiquidityTokens(
+      amountA,
+      amountB,
+      pool.reserveA,
+      pool.reserveB,
+      pool.lpTokenSupply
     );
   }
 
   /**
-   * Add liquidity to a pool
-   * @param wallet - Wallet context state
-   * @param pool - Pool to add liquidity to
-   * @param amountA - Amount of token A to add (in smallest units)
-   * @param amountB - Amount of token B to add (in smallest units)
-   * @returns Transaction signature
+   * Calculate expected tokens for removing liquidity
+   */
+  calculateRemoveAmounts(
+    pool: Pool,
+    lpTokenAmount: bigint
+  ): { tokenA: bigint; tokenB: bigint } {
+    if (pool.lpTokenSupply === BigInt(0)) {
+      return { tokenA: BigInt(0), tokenB: BigInt(0) };
+    }
+
+    const share = Number(lpTokenAmount) / Number(pool.lpTokenSupply);
+    const tokenA = BigInt(Math.floor(Number(pool.reserveA) * share));
+    const tokenB = BigInt(Math.floor(Number(pool.reserveB) * share));
+
+    return { tokenA, tokenB };
+  }
+
+  /**
+   * Build add liquidity transaction
+   * Uses pool config directly (same pattern as swap)
+   */
+  async buildAddLiquidityTransaction(
+    params: AddLiquidityParams,
+    userPublicKey: PublicKey
+  ): Promise<Transaction> {
+    const { pool, amountA, amountB, minLpTokens = BigInt(0) } = params;
+    
+    if (!this.programId) {
+      throw new Error('Program ID not configured. Use getLiquidityService(connection, programId).');
+    }
+
+    // Find pool config from dex-config.json (same as swap does)
+    const poolConfig = dexConfig.pools.find(p => p.poolAddress === pool.id);
+    if (!poolConfig) {
+      throw new Error(`Pool config not found for ${pool.id}`);
+    }
+
+    const transaction = new Transaction();
+    const poolAddress = new PublicKey(poolConfig.poolAddress);
+    const poolAuthority = new PublicKey(poolConfig.authority);
+    const poolTokenAccountA = new PublicKey(poolConfig.tokenAccountA);
+    const poolTokenAccountB = new PublicKey(poolConfig.tokenAccountB);
+    const lpTokenMint = new PublicKey(poolConfig.poolTokenMint);
+    const feeAccount = new PublicKey(poolConfig.feeAccount);
+    const tokenAMint = new PublicKey(poolConfig.tokenA);
+    const tokenBMint = new PublicKey(poolConfig.tokenB);
+    
+    // Get or create user's token accounts (same pattern as swap)
+    const userTokenAAccount = await findOrCreateATA(
+      this.connection,
+      userPublicKey,
+      tokenAMint,
+      userPublicKey,
+      transaction
+    );
+    
+    const userTokenBAccount = await findOrCreateATA(
+      this.connection,
+      userPublicKey,
+      tokenBMint,
+      userPublicKey,
+      transaction
+    );
+
+    const userLpTokenAccount = await findOrCreateATA(
+      this.connection,
+      userPublicKey,
+      lpTokenMint,
+      userPublicKey,
+      transaction
+    );
+
+    // Add the add liquidity instruction with all required accounts
+    const addLiquidityIx = createAddLiquidityInstruction(
+      this.programId,
+      poolAddress,
+      poolAuthority,
+      poolTokenAccountA,
+      poolTokenAccountB,
+      lpTokenMint,
+      feeAccount,
+      tokenAMint,
+      tokenBMint,
+      userPublicKey,
+      userTokenAAccount,
+      userTokenBAccount,
+      userLpTokenAccount,
+      amountA,
+      amountB,
+      minLpTokens
+    );
+
+    transaction.add(addLiquidityIx);
+
+    // Set recent blockhash and fee payer
+    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed');
+    transaction.recentBlockhash = blockhash;
+    transaction.feePayer = userPublicKey;
+    transaction.lastValidBlockHeight = lastValidBlockHeight;
+
+    return transaction;
+  }
+
+  /**
+   * Build remove liquidity transaction
+   * Uses pool config directly (same pattern as swap)
+   */
+  async buildRemoveLiquidityTransaction(
+    params: RemoveLiquidityParams,
+    userPublicKey: PublicKey
+  ): Promise<Transaction> {
+    const { pool, lpTokenAmount, minTokenA = BigInt(0), minTokenB = BigInt(0) } = params;
+    
+    if (!this.programId) {
+      throw new Error('Program ID not configured. Use getLiquidityService(connection, programId).');
+    }
+
+    // Find pool config from dex-config.json (same as swap does)
+    const poolConfig = dexConfig.pools.find(p => p.poolAddress === pool.id);
+    if (!poolConfig) {
+      throw new Error(`Pool config not found for ${pool.id}`);
+    }
+
+    const transaction = new Transaction();
+    const poolAddress = new PublicKey(poolConfig.poolAddress);
+    const poolAuthority = new PublicKey(poolConfig.authority);
+    const poolTokenAccountA = new PublicKey(poolConfig.tokenAccountA);
+    const poolTokenAccountB = new PublicKey(poolConfig.tokenAccountB);
+    const lpTokenMint = new PublicKey(poolConfig.poolTokenMint);
+    const feeAccount = new PublicKey(poolConfig.feeAccount);
+    const tokenAMint = new PublicKey(poolConfig.tokenA);
+    const tokenBMint = new PublicKey(poolConfig.tokenB);
+    
+    // Get user's token accounts (they should exist if removing liquidity)
+    const userTokenAAccount = await getAssociatedTokenAddress(
+      tokenAMint,
+      userPublicKey
+    );
+    
+    const userTokenBAccount = await getAssociatedTokenAddress(
+      tokenBMint,
+      userPublicKey
+    );
+    
+    const userLpTokenAccount = await getAssociatedTokenAddress(
+      lpTokenMint,
+      userPublicKey
+    );
+
+    // Add the remove liquidity instruction with all required accounts
+    const removeLiquidityIx = createRemoveLiquidityInstruction(
+      this.programId,
+      poolAddress,
+      poolAuthority,
+      poolTokenAccountA,
+      poolTokenAccountB,
+      lpTokenMint,
+      feeAccount,
+      tokenAMint,
+      tokenBMint,
+      userPublicKey,
+      userTokenAAccount,
+      userTokenBAccount,
+      userLpTokenAccount,
+      lpTokenAmount,
+      minTokenA,
+      minTokenB
+    );
+
+    transaction.add(removeLiquidityIx);
+
+    // Set recent blockhash and fee payer
+    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed');
+    transaction.recentBlockhash = blockhash;
+    transaction.feePayer = userPublicKey;
+    transaction.lastValidBlockHeight = lastValidBlockHeight;
+
+    return transaction;
+  }
+
+  /**
+   * Execute add liquidity transaction
    */
   async addLiquidity(
+    params: AddLiquidityParams,
     wallet: WalletContextState,
-    pool: Pool,
-    amountA: string,
-    amountB: string
-  ): Promise<string> {
+    onStatusUpdate?: (status: TransactionStatus, signature?: string, error?: string) => void
+  ): Promise<LiquidityExecutionResult> {
     if (!wallet.publicKey || !wallet.signTransaction) {
-      throw new Error(ERROR_MESSAGES.WALLET_NOT_CONNECTED);
+      throw new Error('Wallet not connected or does not support transaction signing');
     }
 
-    // Validate amounts
-    if (new BigNumber(amountA).isLessThanOrEqualTo(0) || new BigNumber(amountB).isLessThanOrEqualTo(0)) {
-      throw new Error(ERROR_MESSAGES.INVALID_AMOUNT);
-    }
+    try {
+      onStatusUpdate?.(TransactionStatus.PENDING);
 
-    // Build add liquidity instruction
-    const addLiquidityInstruction = await this.buildAddLiquidityInstruction(
-      wallet.publicKey,
-      pool,
-      amountA,
-      amountB
-    );
+      // Build transaction
+      const transaction = await this.buildAddLiquidityTransaction(
+        params,
+        wallet.publicKey
+      );
 
-    // Create and send transaction
-    const transaction = new Transaction().add(addLiquidityInstruction);
-    transaction.feePayer = wallet.publicKey;
+      // Get recent blockhash
+      const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed');
+      transaction.recentBlockhash = blockhash;
+      transaction.feePayer = wallet.publicKey;
 
-    // Get recent blockhash
-    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash();
-    transaction.recentBlockhash = blockhash;
+      // Sign transaction
+      const signedTransaction = await wallet.signTransaction(transaction);
 
-    // Sign transaction
-    const signedTransaction = await wallet.signTransaction(transaction);
+      // Send transaction
+      const signature = await this.connection.sendRawTransaction(
+        signedTransaction.serialize(),
+        {
+          skipPreflight: false,
+          preflightCommitment: 'confirmed',
+          maxRetries: 3,
+        }
+      );
 
-    // Send transaction
-    const signature = await this.connection.sendRawTransaction(
-      signedTransaction.serialize(),
-      {
-        skipPreflight: false,
-        preflightCommitment: 'confirmed',
+      onStatusUpdate?.(TransactionStatus.PENDING, signature);
+
+      // Wait for confirmation
+      const confirmation = await this.connection.confirmTransaction(
+        {
+          signature,
+          blockhash,
+          lastValidBlockHeight,
+        },
+        'confirmed'
+      );
+
+      if (confirmation.value.err) {
+        const error = `Transaction failed: ${JSON.stringify(confirmation.value.err)}`;
+        onStatusUpdate?.(TransactionStatus.FAILED, signature, error);
+        return {
+          signature,
+          status: TransactionStatus.FAILED,
+          error,
+        };
       }
-    );
 
-    // Confirm transaction
-    await this.connection.confirmTransaction(
-      {
+      onStatusUpdate?.(TransactionStatus.CONFIRMED, signature);
+      return {
         signature,
-        blockhash,
-        lastValidBlockHeight,
-      },
-      'confirmed'
-    );
+        status: TransactionStatus.CONFIRMED,
+      };
 
-    return signature;
+    } catch (error) {
+      const errorMessage = this.parseTransactionError(error);
+      console.error('Add liquidity failed:', error);
+      onStatusUpdate?.(TransactionStatus.FAILED, undefined, errorMessage);
+      
+      return {
+        signature: '',
+        status: TransactionStatus.FAILED,
+        error: errorMessage,
+      };
+    }
   }
 
   /**
-   * Remove liquidity from a pool
-   * @param wallet - Wallet context state
-   * @param pool - Pool to remove liquidity from
-   * @param lpTokenAmount - Amount of LP tokens to burn (in smallest units)
-   * @returns Transaction signature
+   * Execute remove liquidity transaction
    */
   async removeLiquidity(
+    params: RemoveLiquidityParams,
     wallet: WalletContextState,
-    pool: Pool,
-    lpTokenAmount: string
-  ): Promise<string> {
+    onStatusUpdate?: (status: TransactionStatus, signature?: string, error?: string) => void
+  ): Promise<LiquidityExecutionResult> {
     if (!wallet.publicKey || !wallet.signTransaction) {
-      throw new Error(ERROR_MESSAGES.WALLET_NOT_CONNECTED);
+      throw new Error('Wallet not connected or does not support transaction signing');
     }
 
-    // Validate amount
-    if (new BigNumber(lpTokenAmount).isLessThanOrEqualTo(0)) {
-      throw new Error(ERROR_MESSAGES.INVALID_AMOUNT);
-    }
-
-    // Build remove liquidity instruction
-    const removeLiquidityInstruction = await this.buildRemoveLiquidityInstruction(
-      wallet.publicKey,
-      pool,
-      lpTokenAmount
-    );
-
-    // Create and send transaction
-    const transaction = new Transaction().add(removeLiquidityInstruction);
-    transaction.feePayer = wallet.publicKey;
-
-    // Get recent blockhash
-    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash();
-    transaction.recentBlockhash = blockhash;
-
-    // Sign transaction
-    const signedTransaction = await wallet.signTransaction(transaction);
-
-    // Send transaction
-    const signature = await this.connection.sendRawTransaction(
-      signedTransaction.serialize(),
-      {
-        skipPreflight: false,
-        preflightCommitment: 'confirmed',
-      }
-    );
-
-    // Confirm transaction
-    await this.connection.confirmTransaction(
-      {
-        signature,
-        blockhash,
-        lastValidBlockHeight,
-      },
-      'confirmed'
-    );
-
-    return signature;
-  }
-
-  /**
-   * Get user's liquidity positions across all pools
-   * @param walletAddress - User's wallet address
-   * @param pools - Array of pools to check
-   * @returns Array of liquidity positions
-   */
-  async getUserPositions(
-    walletAddress: string,
-    pools: Pool[]
-  ): Promise<LiquidityPosition[]> {
-    const positions: LiquidityPosition[] = [];
-    const userPubkey = new PublicKey(walletAddress);
-
-    for (const pool of pools) {
-      try {
-        // Get user's LP token account
-        const lpTokenMint = new PublicKey(pool.poolTokenMint);
-        const userLpTokenAccount = await getAssociatedTokenAddress(
-          lpTokenMint,
-          userPubkey
-        );
-
-        // Fetch LP token balance
-        const lpTokenAccountInfo = await getAccount(this.connection, userLpTokenAccount);
-        const lpTokenBalance = lpTokenAccountInfo.amount.toString();
-
-        // Skip if no balance
-        if (new BigNumber(lpTokenBalance).isZero()) {
-          continue;
-        }
-
-        // Get total LP supply
-        const totalLpSupply = await this.getLpTokenSupply(pool.poolTokenMint);
-
-        // Calculate share percentage
-        const sharePercent = new BigNumber(lpTokenBalance)
-          .dividedBy(totalLpSupply)
-          .multipliedBy(100)
-          .toNumber();
-
-        // Calculate underlying token amounts
-        const { amountA, amountB } = calculateRemoveLiquidityAmounts(
-          lpTokenBalance,
-          totalLpSupply,
-          pool.liquidityA,
-          pool.liquidityB
-        );
-
-        positions.push({
-          pool,
-          lpTokenBalance,
-          sharePercent,
-          tokenAAmount: amountA,
-          tokenBAmount: amountB,
-        });
-      } catch (error) {
-        // Account doesn't exist or other error - skip this pool
-        console.debug(`No position found for pool ${pool.poolAddress}:`, error);
-        continue;
-      }
-    }
-
-    return positions;
-  }
-
-  /**
-   * Calculate token amounts to receive when removing liquidity
-   * @param pool - Pool to remove liquidity from
-   * @param lpTokenAmount - Amount of LP tokens to burn
-   * @param totalLpSupply - Total supply of LP tokens
-   * @returns Object containing amounts of both tokens to receive
-   */
-  calculateRemoveLiquidityAmounts(
-    pool: Pool,
-    lpTokenAmount: string,
-    totalLpSupply: string
-  ): { amountA: string; amountB: string } {
-    return calculateRemoveLiquidityAmounts(
-      lpTokenAmount,
-      totalLpSupply,
-      pool.liquidityA,
-      pool.liquidityB
-    );
-  }
-
-  /**
-   * Get LP token total supply for a pool
-   * @param poolTokenMint - Pool token mint address
-   * @returns Total supply as string
-   */
-  private async getLpTokenSupply(poolTokenMint: string): Promise<string> {
     try {
-      const mintPubkey = new PublicKey(poolTokenMint);
-      const mintInfo = await this.connection.getTokenSupply(mintPubkey);
-      return mintInfo.value.amount;
+      onStatusUpdate?.(TransactionStatus.PENDING);
+
+      // Build transaction
+      const transaction = await this.buildRemoveLiquidityTransaction(
+        params,
+        wallet.publicKey
+      );
+
+      // Get recent blockhash
+      const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed');
+      transaction.recentBlockhash = blockhash;
+      transaction.feePayer = wallet.publicKey;
+
+      // Sign transaction
+      const signedTransaction = await wallet.signTransaction(transaction);
+
+      // Send transaction
+      const signature = await this.connection.sendRawTransaction(
+        signedTransaction.serialize(),
+        {
+          skipPreflight: false,
+          preflightCommitment: 'confirmed',
+          maxRetries: 3,
+        }
+      );
+
+      onStatusUpdate?.(TransactionStatus.PENDING, signature);
+
+      // Wait for confirmation
+      const confirmation = await this.connection.confirmTransaction(
+        {
+          signature,
+          blockhash,
+          lastValidBlockHeight,
+        },
+        'confirmed'
+      );
+
+      if (confirmation.value.err) {
+        const error = `Transaction failed: ${JSON.stringify(confirmation.value.err)}`;
+        onStatusUpdate?.(TransactionStatus.FAILED, signature, error);
+        return {
+          signature,
+          status: TransactionStatus.FAILED,
+          error,
+        };
+      }
+
+      onStatusUpdate?.(TransactionStatus.CONFIRMED, signature);
+      return {
+        signature,
+        status: TransactionStatus.CONFIRMED,
+      };
+
     } catch (error) {
-      console.error(`Error fetching LP token supply for ${poolTokenMint}:`, error);
-      return '0';
+      const errorMessage = this.parseTransactionError(error);
+      console.error('Remove liquidity failed:', error);
+      onStatusUpdate?.(TransactionStatus.FAILED, undefined, errorMessage);
+      
+      return {
+        signature: '',
+        status: TransactionStatus.FAILED,
+        error: errorMessage,
+      };
     }
   }
 
   /**
-   * Build add liquidity instruction (placeholder - actual implementation depends on program interface)
-   * @param userPublicKey - User's public key
-   * @param pool - Pool to add liquidity to
-   * @param amountA - Amount of token A
-   * @param amountB - Amount of token B
-   * @returns Transaction instruction
+   * Parse transaction error for user-friendly message
    */
-  private async buildAddLiquidityInstruction(
-    userPublicKey: PublicKey,
-    pool: Pool,
-    amountA: string,
-    amountB: string
-  ): Promise<TransactionInstruction> {
-    // This is a placeholder implementation
-    // The actual instruction building depends on the specific program interface
-    // You would need to:
-    // 1. Get or create user token accounts for both tokens
-    // 2. Get or create user LP token account
-    // 3. Build the instruction data according to the program's instruction format
-    // 4. Include all required accounts
+  parseTransactionError(error: any): string {
+    if (typeof error === 'string') {
+      return error;
+    }
 
-    const keys = [
-      { pubkey: new PublicKey(pool.poolAddress), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.authority), isSigner: false, isWritable: false },
-      { pubkey: new PublicKey(pool.tokenAccountA), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.tokenAccountB), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.poolTokenMint), isSigner: false, isWritable: true },
-      { pubkey: userPublicKey, isSigner: true, isWritable: false },
-      // Add user token accounts here
-    ];
+    if (error?.message) {
+      const message = error.message.toLowerCase();
+      
+      if (message.includes('insufficient funds') || message.includes('insufficient lamports')) {
+        return 'Insufficient SOL balance to pay for transaction fees.';
+      }
+      
+      if (message.includes('slippage tolerance exceeded') || message.includes('slippage')) {
+        return 'Price moved beyond your slippage tolerance. Try increasing slippage or reducing the amount.';
+      }
+      
+      if (message.includes('blockhash not found')) {
+        return 'Transaction expired. Please try again.';
+      }
+      
+      if (message.includes('user rejected')) {
+        return 'Transaction was rejected by user.';
+      }
 
-    // Build instruction data (this is program-specific)
-    const data = Buffer.from([
-      // Instruction discriminator for add liquidity
-      // Amount A
-      // Amount B
-    ]);
+      return error.message;
+    }
 
-    return new TransactionInstruction({
-      keys,
-      programId: this.programId,
-      data,
-    });
+    return 'An unknown error occurred during the liquidity operation.';
   }
 
   /**
-   * Build remove liquidity instruction (placeholder - actual implementation depends on program interface)
-   * @param userPublicKey - User's public key
-   * @param pool - Pool to remove liquidity from
-   * @param lpTokenAmount - Amount of LP tokens to burn
-   * @returns Transaction instruction
+   * Validate add liquidity parameters
    */
-  private async buildRemoveLiquidityInstruction(
-    userPublicKey: PublicKey,
+  validateAddLiquidity(
     pool: Pool,
-    lpTokenAmount: string
-  ): Promise<TransactionInstruction> {
-    // This is a placeholder implementation
-    // The actual instruction building depends on the specific program interface
+    amountA: bigint,
+    amountB: bigint,
+    userTokenABalance: bigint,
+    userTokenBBalance: bigint
+  ): { isValid: boolean; errors: string[] } {
+    const errors: string[] = [];
 
-    const keys = [
-      { pubkey: new PublicKey(pool.poolAddress), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.authority), isSigner: false, isWritable: false },
-      { pubkey: new PublicKey(pool.tokenAccountA), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.tokenAccountB), isSigner: false, isWritable: true },
-      { pubkey: new PublicKey(pool.poolTokenMint), isSigner: false, isWritable: true },
-      { pubkey: userPublicKey, isSigner: true, isWritable: false },
-      // Add user token accounts here
-    ];
+    if (amountA <= BigInt(0)) {
+      errors.push(`${pool.tokenA.symbol} amount must be greater than 0`);
+    }
 
-    // Build instruction data (this is program-specific)
-    const data = Buffer.from([
-      // Instruction discriminator for remove liquidity
-      // LP token amount
-    ]);
+    if (amountB <= BigInt(0)) {
+      errors.push(`${pool.tokenB.symbol} amount must be greater than 0`);
+    }
 
-    return new TransactionInstruction({
-      keys,
-      programId: this.programId,
-      data,
-    });
+    if (amountA > userTokenABalance) {
+      errors.push(`Insufficient ${pool.tokenA.symbol} balance`);
+    }
+
+    if (amountB > userTokenBBalance) {
+      errors.push(`Insufficient ${pool.tokenB.symbol} balance`);
+    }
+
+    // Check if pool ratio is maintained (within tolerance)
+    if (pool.reserveA > BigInt(0) && pool.reserveB > BigInt(0)) {
+      const currentRatio = Number(pool.reserveA) / Number(pool.reserveB);
+      const newRatio = Number(amountA) / Number(amountB);
+      const ratioDiff = Math.abs(newRatio - currentRatio) / currentRatio;
+
+      if (ratioDiff > 0.05) { // 5% tolerance
+        errors.push('Amount ratio does not match pool ratio. Please adjust your amounts.');
+      }
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors,
+    };
   }
 
   /**
-   * Update connection instance
-   * @param connection - New connection instance
+   * Validate remove liquidity parameters
    */
-  updateConnection(connection: Connection): void {
-    this.connection = connection;
+  validateRemoveLiquidity(
+    pool: Pool,
+    lpTokenAmount: bigint,
+    userLpTokenBalance: bigint
+  ): { isValid: boolean; errors: string[] } {
+    const errors: string[] = [];
+
+    if (lpTokenAmount <= BigInt(0)) {
+      errors.push('LP token amount must be greater than 0');
+    }
+
+    if (lpTokenAmount > userLpTokenBalance) {
+      errors.push('Insufficient LP token balance');
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors,
+    };
   }
 }
+
+// Export singleton instance
+let liquidityService: LiquidityService | null = null;
+
+export const getLiquidityService = (connection: Connection, programId?: string): LiquidityService => {
+  if (!liquidityService || liquidityService['connection'] !== connection) {
+    liquidityService = new LiquidityService(connection, programId);
+  }
+  return liquidityService;
+};
 
